@@ -455,7 +455,12 @@ static int pd_parse_pdata(struct pd_port *pd_port)
 		pd_parse_pdata_src_cap_ext(pd_port, np);
 		pd_parse_pdata_mfrs(pd_port, np);
 	} else {
-		pr_info("%s no pd-data, using defaults\n", __func__);
+		/* No DT description: advertise 5 V only.  Do not fabricate a
+		 * high-voltage sink capability here; a 9 V contract must come
+		 * from a verified fixed PDO advertised by the source.
+		 */
+		pr_warn("%s no pd-data DT node, using 5V-only defaults\n",
+			__func__);
 		pd_port->local_src_cap_default.nr = 1;
 		pd_port->local_src_cap_default.pdos[0] = 0x00019096; /* 5V, 1500mA */
 		pd_port->local_snk_cap.nr = 1;
@@ -533,10 +538,13 @@ static void pd_core_power_flags_init(struct pd_port *pd_port)
 		else
 			pr_err("%s get dr_check data fail\n", __func__);
 	} else {
-		pd_port->dpm_caps = DPM_CAP_LOCAL_DR_POWER |
-			DPM_CAP_LOCAL_DR_DATA |
-			DPM_CAP_LOCAL_USB_COMM |
-			DPM_CAP_LOCAL_NO_SUSPEND;
+		/* Sink-only defaults.  Claiming dual-role power/data without a
+		 * matching DT description invites unsolicited role swaps.
+		 */
+		pr_warn("%s no dpm_caps DT node, using sink-only defaults\n",
+			__func__);
+		pd_port->dpm_caps = DPM_CAP_LOCAL_USB_COMM |
+				DPM_CAP_LOCAL_NO_SUSPEND;
 	}
 
 	pr_info("dpm_caps = 0x%08x\n", pd_port->dpm_caps);

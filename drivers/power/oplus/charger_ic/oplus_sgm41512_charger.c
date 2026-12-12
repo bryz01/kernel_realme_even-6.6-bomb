@@ -5,6 +5,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/irq.h>
 #include <linux/miscdevice.h>
@@ -65,6 +66,23 @@
 #define BC12_RETRY_TIMES 2
 #define sgm41512_IRQ_WAKE_TIME	(2000) /* ms */
 #define INIT_STATUS_TIME_5S (5000) /* ms */
+
+/*
+ * USB-PD / VAC OVP safety policy.
+ *
+ * REG06[7:6] selects the input (VAC) over-voltage threshold.  The hardware
+ * default and the vendor reference value are 0x56, i.e. 6.5 V.  Raising it
+ * to 0x96 (10.5 V) is only legitimate while a 9 V fixed PD contract is
+ * actually live.  Leaving it at 10.5 V unconditionally removes the only
+ * hardware protection against an over-voltage / non-compliant 5 V charger.
+ */
+#define SGM41512_PD_5V_MV			5000
+#define SGM41512_PD_9V_MV			9000
+#define SGM41512_PD_MAX_CURRENT_MA		2000
+#define SGM41512_PD_MIN_9V_CURRENT_MA		1500
+#define SGM41512_PD_HIGH_VBUS_THRESHOLD_MV	7500
+#define SGM41512_VAC_OVP_VERIFY_MS		2000
+#define SGM41512_VAC_OVP_POLL_MS		5000
 
 extern int oplus_get_rtc_ui_soc(void);
 extern int oplus_set_rtc_ui_soc(int value);
@@ -141,6 +159,11 @@ struct chip_sgm41512 {
 	struct	notifier_block pd_nb;
 	struct	tcpc_device *tcpc;
 	int	pd_type;
+	int	pd_request_mv;		/* last voltage requested from the source */
+	bool	pd_9v_capable;		/* source advertised a usable 9V fixed PDO */
+	bool	vac_ovp_high;		/* REG06 currently at 10.5V instead of 6.5V */
+	struct	mutex vac_ovp_lock;	/* serialises OVP state vs. PD events */
+	struct	delayed_work vac_ovp_work;
 	struct	power_supply *psy;
 	struct	power_supply_desc psy_desc;
 };
@@ -310,6 +333,148 @@ static int sgm41512_config_interface (struct chip_sgm41512 *chip, int RegNum, in
 	mutex_unlock(&sgm41512_i2c_access);
 
 	return ret;
+}
+
+/*
+ * Find a *fixed* 9 V source PDO that can actually deliver useful power.
+ * PPS APDOs, battery and variable supplies advertise a voltage range but
+ * cannot satisfy a fixed 9 V request, so they must not be used to justify
+ * raising the input OVP threshold.
+ */
+static int sgm41512_pd_find_9v_fixed(struct chip_sgm41512 *chip, int *ma)
+{
+	struct tcpm_remote_power_cap cap;
+	int i, nr, ret;
+
+	if (!chip || !chip->tcpc)
+		return -ENODEV;
+
+	memset(&cap, 0, sizeof(cap));
+	ret = tcpm_get_remote_power_cap(chip->tcpc, &cap);
+	if (ret < 0 || cap.nr == 0)
+		return -ENODATA;
+
+	nr = min_t(int, cap.nr, ARRAY_SIZE(cap.max_mv));
+	for (i = 0; i < nr; i++) {
+		if (cap.type[i] != TCPM_POWER_CAP_VAL_TYPE_FIXED)
+			continue;
+		if (cap.min_mv[i] > SGM41512_PD_9V_MV ||
+		    cap.max_mv[i] < SGM41512_PD_9V_MV)
+			continue;
+		if (cap.ma[i] < SGM41512_PD_MIN_9V_CURRENT_MA)
+			continue;
+
+		*ma = min_t(int, cap.ma[i], SGM41512_PD_MAX_CURRENT_MA);
+		return 0;
+	}
+
+	return -ENODATA;
+}
+
+/*
+ * Write only REG06[7:6].  A full-register 0x56/0x96 write also clobbers the
+ * VINDPM and OTG voltage-limit bits, so runtime changes must be masked.
+ * Caller must hold chip->vac_ovp_lock.
+ */
+static int __sgm41512_set_vac_ovp(struct chip_sgm41512 *chip, int ovp)
+{
+	bool high;
+	int rc;
+
+	if (atomic_read(&chip->charger_suspended))
+		return -EAGAIN;
+
+	high = (ovp == REG06_SGM41512_OVP_10P5V);
+	if (chip->vac_ovp_high == high)
+		return 0;
+
+	rc = sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS,
+				       ovp, REG06_SGM41512_OVP_MASK);
+	if (rc < 0) {
+		pr_err("%s: REG06 OVP write failed rc=%d\n", __func__, rc);
+		return rc;
+	}
+
+	chip->vac_ovp_high = high;
+	pr_err("%s: VAC OVP = %s V (REG06 OVP bits)\n", __func__,
+	       high ? "10.5" : "6.5");
+	return 0;
+}
+
+static int sgm41512_set_vac_ovp(struct chip_sgm41512 *chip, int ovp)
+{
+	int rc;
+
+	if (!chip)
+		return -ENODEV;
+	if (ovp != REG06_SGM41512_OVP_6P5V &&
+	    ovp != REG06_SGM41512_OVP_10P5V)
+		return -EINVAL;
+
+	mutex_lock(&chip->vac_ovp_lock);
+	rc = __sgm41512_set_vac_ovp(chip, ovp);
+	mutex_unlock(&chip->vac_ovp_lock);
+
+	return rc;
+}
+
+/* Fail safe: 10.5 V OVP is allowed only for a live, measured 9 V contract. */
+static void sgm41512_vac_ovp_reconcile(struct chip_sgm41512 *chip)
+{
+	bool want_high;
+	int vbus_mv;
+
+	if (!chip)
+		return;
+
+	vbus_mv = battery_get_vbus();
+
+	mutex_lock(&chip->vac_ovp_lock);
+	want_high = chip->pd_type != PD_INACTIVE &&
+		    chip->pd_request_mv == SGM41512_PD_9V_MV &&
+		    vbus_mv > SGM41512_PD_HIGH_VBUS_THRESHOLD_MV;
+
+	if (want_high != chip->vac_ovp_high)
+		__sgm41512_set_vac_ovp(chip, want_high ?
+			REG06_SGM41512_OVP_10P5V : REG06_SGM41512_OVP_6P5V);
+	mutex_unlock(&chip->vac_ovp_lock);
+}
+
+static void sgm41512_vac_ovp_work_fn(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct chip_sgm41512 *chip = container_of(dwork,
+				struct chip_sgm41512, vac_ovp_work);
+	bool keep_watching;
+	unsigned int delay_ms;
+
+	sgm41512_vac_ovp_reconcile(chip);
+
+	mutex_lock(&chip->vac_ovp_lock);
+	keep_watching = chip->pd_type != PD_INACTIVE &&
+			chip->pd_request_mv == SGM41512_PD_9V_MV;
+	/* If the safe threshold could not be restored (e.g. charger
+	 * suspended), retry instead of leaving the relaxed threshold set.
+	 */
+	if (chip->vac_ovp_high && !keep_watching)
+		delay_ms = SGM41512_VAC_OVP_VERIFY_MS;
+	else if (keep_watching)
+		delay_ms = SGM41512_VAC_OVP_POLL_MS;
+	else
+		delay_ms = 0;
+	mutex_unlock(&chip->vac_ovp_lock);
+
+	if (delay_ms)
+		schedule_delayed_work(&chip->vac_ovp_work,
+				      msecs_to_jiffies(delay_ms));
+}
+
+static void sgm41512_vac_ovp_verify(struct chip_sgm41512 *chip,
+				    unsigned int delay_ms)
+{
+	if (chip)
+		schedule_delayed_work(&chip->vac_ovp_work,
+				      msecs_to_jiffies(delay_ms));
 }
 
 static int sgm41512_usbin_input_current_limit[] = {
@@ -1064,9 +1229,16 @@ int oplus_sgm41512_get_charger_type(void)
 {
 	struct chip_sgm41512 *chip = charger_ic;
 
+	/*
+	 * The OPlus charging core only starts PD negotiation for DCP, but a
+	 * PD source without the USB-comm-capable bit is detected as SDP by
+	 * BC1.2.  Promote it only when a usable 9 V fixed PDO was actually
+	 * advertised: a plain 5 V PD brick must not be reported as a DCP
+	 * (which would let the core pull DCP current from it).
+	 */
 	if (chip && chip->tcpc &&
 	    oplus_sgm41512_get_pd_type() != PD_INACTIVE &&
-	    !tcpm_is_comm_capable(chip->tcpc))
+	    chip->pd_9v_capable && !tcpm_is_comm_capable(chip->tcpc))
 		return POWER_SUPPLY_TYPE_USB_DCP;
 
 	return charger_type_sgm;
@@ -1268,10 +1440,19 @@ static int sgm41512_reset_charger(void)
 	if (rc < 0) {
 		pr_err("Couldn't reset REG05 rc = %d\n", rc);
 	}
-	rc = sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x96, 0xFF);
+	/*
+	 * 0x56 == OVP 6.5 V, OTG limit 5.15 V, VINDPM 4.5 V.  Never boot or
+	 * reset into the 10.5 V threshold: a high-voltage contract can only
+	 * exist after explicit PD negotiation (see oplus_sgm41512_pd_setup).
+	 */
+	mutex_lock(&chip->vac_ovp_lock);
+	rc = sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x56, 0xFF);
 	if (rc < 0) {
 		pr_err("Couldn't reset REG06 rc = %d\n", rc);
 	}
+	chip->vac_ovp_high = false;
+	chip->pd_request_mv = SGM41512_PD_5V_MV;
+	mutex_unlock(&chip->vac_ovp_lock);
 	rc = sgm41512_config_interface(chip, REG07_SGM41512_ADDRESS, 0x48, 0xFF);
 	if (rc < 0) {
 		pr_err("Couldn't reset REG07 rc = %d\n", rc);
@@ -1569,52 +1750,69 @@ int oplus_sgm41512_get_pd_type(void)
 int oplus_sgm41512_pd_setup(void)
 {
 	struct chip_sgm41512 *chip = charger_ic;
-	struct tcpm_remote_power_cap cap;
-	int req_mv = 5000;
-	int req_ma = 2000;
-	int vbus_mv;
-	int i, ret;
+	int req_ma = SGM41512_PD_MAX_CURRENT_MA;
+	int vbus_mv, ret;
 
-	if (!chip || !chip->tcpc || chip->pd_type == PD_INACTIVE)
+	if (!chip)
 		return -EINVAL;
 
+	/* No live PD contract: never leave the charger exposed at 10.5 V. */
+	if (!chip->tcpc || chip->pd_type == PD_INACTIVE) {
+		chip->pd_request_mv = SGM41512_PD_5V_MV;
+		chip->pd_9v_capable = false;
+		sgm41512_vac_ovp_reconcile(chip);
+		return -EINVAL;
+	}
+
 	vbus_mv = battery_get_vbus();
-	if (vbus_mv > 7500) {
-		ret = tcpm_dpm_pd_request(chip->tcpc, 5000, 2000, NULL);
+	if (vbus_mv > SGM41512_PD_HIGH_VBUS_THRESHOLD_MV) {
+		/* Already on a high-voltage contract: step back down and let
+		 * the guard work restore 6.5 V once VBUS has settled.
+		 */
+		chip->pd_request_mv = SGM41512_PD_5V_MV;
+		ret = tcpm_dpm_pd_request(chip->tcpc, SGM41512_PD_5V_MV,
+					  SGM41512_PD_MAX_CURRENT_MA, NULL);
 		pr_err("%s: step down to 5V ret=%d\n", __func__, ret);
+		sgm41512_vac_ovp_verify(chip, SGM41512_VAC_OVP_VERIFY_MS);
 		return ret;
 	}
 
-	memset(&cap, 0, sizeof(cap));
-	ret = tcpm_get_remote_power_cap(chip->tcpc, &cap);
-	if (ret < 0 || cap.nr == 0) {
-		pr_err("%s: get remote power cap failed (%d)\n", __func__, ret);
-		return -EINVAL;
+	/* Only a fixed 9 V PDO with usable current is worth raising the input
+	 * OVP for.  APDO / battery / variable ranges are not valid targets
+	 * for a fixed 9 V request.
+	 */
+	ret = sgm41512_pd_find_9v_fixed(chip, &req_ma);
+	chip->pd_9v_capable = (ret == 0);
+	if (ret < 0) {
+		chip->pd_request_mv = SGM41512_PD_5V_MV;
+		sgm41512_set_vac_ovp(chip, REG06_SGM41512_OVP_6P5V);
+		ret = tcpm_dpm_pd_request(chip->tcpc, SGM41512_PD_5V_MV,
+					  SGM41512_PD_MAX_CURRENT_MA, NULL);
+		pr_err("%s: no usable 9V fixed PDO, stay at 5V ret=%d\n",
+		       __func__, ret);
+		return ret;
 	}
 
-	for (i = 0; i < cap.nr; i++) {
-		if (cap.type[i] == TCPM_POWER_CAP_VAL_TYPE_FIXED &&
-		    cap.min_mv[i] <= 9000 && 9000 <= cap.max_mv[i]) {
-			req_mv = 9000;
-			req_ma = min(cap.ma[i], 2000);
-			break;
-		}
-	}
-	if (req_mv == 5000) {
-		for (i = 0; i < cap.nr; i++) {
-			if (cap.min_mv[i] <= 9000 && 9000 <= cap.max_mv[i]) {
-				req_mv = 9000;
-				req_ma = min(cap.ma[i], 2000);
-				break;
-			}
-		}
+	/* Raise OVP immediately before the transition, then verify that VBUS
+	 * really reached 9 V.  A rejected request or a source that never
+	 * switches gets the 6.5 V threshold restored by the guard work.
+	 */
+	ret = sgm41512_set_vac_ovp(chip, REG06_SGM41512_OVP_10P5V);
+	if (ret < 0)
+		return ret;
+
+	ret = tcpm_dpm_pd_request(chip->tcpc, SGM41512_PD_9V_MV,
+				  req_ma, NULL);
+	pr_err("%s: request %dmV %dmA ret=%d\n", __func__,
+	       SGM41512_PD_9V_MV, req_ma, ret);
+	if (ret < 0) {
+		chip->pd_request_mv = SGM41512_PD_5V_MV;
+		sgm41512_set_vac_ovp(chip, REG06_SGM41512_OVP_6P5V);
+		return ret;
 	}
 
-	if (req_mv > 5000)
-		sgm41512_config_interface(chip, REG06_SGM41512_ADDRESS, 0x96, 0xFF);
-
-	ret = tcpm_dpm_pd_request(chip->tcpc, req_mv, req_ma, NULL);
-	pr_err("%s: request %dmV %dmA ret=%d\n", __func__, req_mv, req_ma, ret);
+	chip->pd_request_mv = SGM41512_PD_9V_MV;
+	sgm41512_vac_ovp_verify(chip, SGM41512_VAC_OVP_VERIFY_MS);
 	return ret;
 }
 
@@ -2542,6 +2740,10 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		} else if (noti->typec_state.old_state == TYPEC_ATTACHED_SNK
 			&& noti->typec_state.new_state == TYPEC_UNATTACHED) {
 			chip->pd_type = PD_INACTIVE;
+			chip->pd_request_mv = SGM41512_PD_5V_MV;
+			chip->pd_9v_capable = false;
+			/* Restore 6.5 V before the next charger is plugged in. */
+			sgm41512_vac_ovp_verify(chip, 0);
 			oplus_sgm41512_set_hz_mode(false);
 			pr_err("USB Plug out\n");
 			if (oplus_vooc_get_fast_chg_type() == CHARGER_SUBTYPE_FASTCHG_VOOC && oplus_chg_get_wait_for_ffc_flag() != true) {
@@ -2560,13 +2762,24 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 		switch (noti->pd_state.connected) {
 		case PD_CONNECT_PE_READY_SNK:
 		case PD_CONNECT_PE_READY_SNK_PD30:
-		case PD_CONNECT_PE_READY_SNK_APDO:
+		case PD_CONNECT_PE_READY_SNK_APDO: {
+			int ma = 0;
+
 			chip->pd_type = PD_ACTIVE;
+			/* Cache the source capability once per contract so the
+			 * charger-type promotion can be based on real PDOs.
+			 */
+			chip->pd_9v_capable =
+				(sgm41512_pd_find_9v_fixed(chip, &ma) == 0);
 			break;
+		}
 		case PD_CONNECT_NONE:
 		case PD_CONNECT_TYPEC_ONLY_SNK:
 		case PD_CONNECT_HARD_RESET:
 			chip->pd_type = PD_INACTIVE;
+			chip->pd_request_mv = SGM41512_PD_5V_MV;
+			chip->pd_9v_capable = false;
+			sgm41512_vac_ovp_verify(chip, 0);
 			break;
 		default:
 			break;
@@ -2645,6 +2858,11 @@ static int sgm41512_driver_probe(struct i2c_client *client, const struct i2c_dev
 	INIT_DELAYED_WORK(&chip->check_vbus_vol_work, do_check_vbus_vol_work);
 	INIT_DELAYED_WORK(&charger_modefy_work, do_charger_modefy_work);
 	INIT_DELAYED_WORK(&chip->init_status_work, sgm41512_init_status_work);
+	INIT_DELAYED_WORK(&chip->vac_ovp_work, sgm41512_vac_ovp_work_fn);
+	mutex_init(&chip->vac_ovp_lock);
+	chip->pd_type = PD_INACTIVE;
+	chip->pd_request_mv = SGM41512_PD_5V_MV;
+	chip->vac_ovp_high = false;
 	chip->irq_wake_lock = wakeup_source_register(chip->dev, "sgm41512_irq_wakelock");
 	sgm41512_parse_dts();
 	sgm41512_irq_registration();
@@ -2693,11 +2911,14 @@ static struct i2c_driver sgm41512_i2c_driver;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
 static void sgm41512_driver_remove(struct i2c_client *client)
 {
-	return;
+	if (charger_ic)
+		cancel_delayed_work_sync(&charger_ic->vac_ovp_work);
 }
 #else
 static int sgm41512_driver_remove(struct i2c_client *client)
 {
+	if (charger_ic)
+		cancel_delayed_work_sync(&charger_ic->vac_ovp_work);
 	return 0;
 }
 #endif

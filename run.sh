@@ -26,9 +26,14 @@ SCRIPT_NAME=$(basename "$0")
 
 # Toolchain & AnyKernel repos
 export CLANG_REPO="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
-export CLANG_BRANCH="main"
+export CLANG_BRANCH="${CLANG_BRANCH:-main}"
+# Pin a toolchain directory for reproducible builds, e.g.
+#   CLANG_DIR=clang-r510928 bash run.sh --choose=1
+# Empty means "newest clang-r* directory in CLANG_BRANCH".
+export CLANG_DIR="${CLANG_DIR:-}"
 export ANYKERNEL_REPO="https://github.com/osm0sis/AnyKernel3.git"
-export ANYKERNEL_BRANCH="master"
+# AnyKernel3 is pinned: master moves and its anykernel.sh layout changes.
+export ANYKERNEL_REV="${ANYKERNEL_REV:-41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1}"
 
 # Text coloring
 NOCOLOR='\033[0m'
@@ -82,21 +87,47 @@ help_msg() {
     echo "Place this script inside the Kernel Tree."
 }
 
+check_submodules() {
+    # drivers/kernelsu is a symlink into the KernelSU git submodule and
+    # drivers/Kconfig sources drivers/kernelsu/Kconfig.  A clean clone has
+    # neither, so even `make even_defconfig` fails before Kconfig parsing.
+    if [ ! -f "${PWD}/drivers/kernelsu/Kconfig" ]; then
+        echo -e "${CYAN}KernelSU submodule missing. Initialising...${NOCOLOR}"
+        git submodule update --init --recursive || exit 1
+    fi
+    if [ ! -f "${PWD}/drivers/kernelsu/Kconfig" ]; then
+        echo -e "${RED}error:${NOCOLOR} drivers/kernelsu/Kconfig is still missing"
+        echo "Run 'git submodule update --init --recursive' manually and retry."
+        exit 1
+    fi
+}
+
 clone_dependencies() {
 
     echo -e "${LIGHTBLUE}Checking dependencies...${NOCOLOR}"
+
+    check_submodules
 
     # ===============================
     # Google Clang
     # ===============================
     if [ ! -d "${PWD}/clang" ]; then
-        echo -e "${CYAN}Clang not found. Cloning latest Google Clang...${NOCOLOR}"
-        
+        echo -e "${CYAN}Clang not found. Cloning Google Clang (${CLANG_BRANCH})...${NOCOLOR}"
+
         git clone --depth=1 ${CLANG_REPO} -b ${CLANG_BRANCH} clang-temp || exit 1
-        
-        # Move highest version folder to ./clang
-        LATEST_CLANG=$(ls clang-temp | grep clang-r | sort -V | tail -n1)
-        mv clang-temp/$LATEST_CLANG clang
+
+        # Use the pinned directory if requested, else the highest version.
+        if [ -n "${CLANG_DIR}" ]; then
+            LATEST_CLANG="${CLANG_DIR}"
+        else
+            LATEST_CLANG=$(ls clang-temp | grep clang-r | sort -V | tail -n1)
+        fi
+        if [ -z "${LATEST_CLANG}" ] || [ ! -d "clang-temp/${LATEST_CLANG}" ]; then
+            echo -e "${RED}error:${NOCOLOR} Clang toolchain '${LATEST_CLANG}' not found"
+            rm -rf clang-temp
+            exit 1
+        fi
+        mv "clang-temp/${LATEST_CLANG}" clang
         rm -rf clang-temp
 
         echo -e "${GREEN}Google Clang (${LATEST_CLANG}) cloned.${NOCOLOR}"
@@ -109,12 +140,19 @@ clone_dependencies() {
         sed 's/(https..*//' | sed 's/ version//')
 
     # ===============================
-    # AnyKernel
+    # AnyKernel (pinned revision)
     # ===============================
     if [ ! -d "${PWD}/anykernel" ]; then
-        echo -e "${CYAN}AnyKernel not found. Cloning...${NOCOLOR}"
-        git clone --depth=1 ${ANYKERNEL_REPO} -b ${ANYKERNEL_BRANCH} anykernel || exit 1
-        echo -e "${GREEN}AnyKernel cloned.${NOCOLOR}"
+        echo -e "${CYAN}AnyKernel not found. Fetching pinned ${ANYKERNEL_REV}...${NOCOLOR}"
+        git init -q anykernel || exit 1
+        git -C anykernel remote add origin "${ANYKERNEL_REPO}" || exit 1
+        if ! git -C anykernel fetch -q --depth=1 origin "${ANYKERNEL_REV}" || \
+           ! git -C anykernel checkout -q --detach FETCH_HEAD; then
+            echo -e "${RED}error:${NOCOLOR} could not fetch AnyKernel3 ${ANYKERNEL_REV}"
+            rm -rf anykernel
+            exit 1
+        fi
+        echo -e "${GREEN}AnyKernel cloned at ${ANYKERNEL_REV}.${NOCOLOR}"
     else
         echo -e "${GREEN}AnyKernel already exists. Skipping clone.${NOCOLOR}"
     fi
@@ -345,6 +383,8 @@ build_kernel() {
     echo "Zip Name: ${zipn}"
     echo "Defconfig: ${DEFCONFIG}"
     echo "Compiler: ${KBUILD_COMPILER_STRING}"
+    echo "Clang dir: ${CLANG_DIR:-auto (newest in ${CLANG_BRANCH})}"
+    echo "AnyKernel3: ${ANYKERNEL_REV}"
     echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
     echo "Last Commit: $(git log --format="%s" -n 1): $(git log --format="%h" -n 1)"
     echo -e "=================================${NOCOLOR}"

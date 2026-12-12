@@ -3,3 +3,8 @@
 /extract-cert
 /x509_certificate_list
 /x509_revocation_list
+
+# Never commit a private module-signing key.  kbuild generates
+# certs/signing_key.pem locally when CONFIG_MODULE_SIG_KEY points at it.
+/mtk_signing_key.pem
+/signing_key.pem

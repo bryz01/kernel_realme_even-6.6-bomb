@@ -174,3 +174,6 @@ sphinx_*/
 out/
 clang
 anykernel
+
+# Local ramoops logs downloaded from Google Drive (do not commit)
+/google_drive/
