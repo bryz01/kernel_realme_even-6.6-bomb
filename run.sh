@@ -12,7 +12,7 @@ export DEVICE="Realme C25 Series and Narzo50A (${CODENAME})"
 export BUILDER="Heliactyl"
 export BUILD_HOST="localHost"
 export TIMESTAMP=$(date +"%Y%m%d")-$(date +"%H%M%S")
-export KBUILD_COMPILER_STRING=$(./clang/bin/clang -v 2>&1 | head -n 1 | sed 's/(https..*//' | sed 's/ version//')
+# KBUILD_COMPILER_STRING is resolved in clone_dependencies(), after ./clang exists.
 export FW="RUI4"
 export zipn="Mairong-Kernel-${FW}-${TIMESTAMP}"
 export LLVM=1 
@@ -50,9 +50,9 @@ WHITE='\033[1;37m'
 
 # Check permission
 script_permissions=$(stat -c %a "$0")
-if [ "$script_permissions" -lt 777 ]; then
+if [ "$script_permissions" -lt 755 ]; then
     echo -e "${RED}error:${NOCOLOR} Don't have enough permission"
-    echo "run 'chmod 0777 $SCRIPT_NAME' and rerun"
+    echo "run 'chmod 0755 $SCRIPT_NAME' and rerun"
     exit 126
 fi
 
@@ -103,6 +103,10 @@ clone_dependencies() {
     else
         echo -e "${GREEN}Clang already exists. Skipping clone.${NOCOLOR}"
     fi
+
+    # Resolve the compiler banner after the toolchain is actually present.
+    export KBUILD_COMPILER_STRING=$(./clang/bin/clang -v 2>&1 | head -n 1 | \
+        sed 's/(https..*//' | sed 's/ version//')
 
     # ===============================
     # AnyKernel

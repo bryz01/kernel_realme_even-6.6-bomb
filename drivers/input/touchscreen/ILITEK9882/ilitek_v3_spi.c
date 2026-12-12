@@ -239,15 +239,23 @@ static int ili_spi_pll_clk_wakeup(void)
 	int index = 0;
 	u8 wdata[32] = {0};
 	u8 wakeup[9] = {0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3};
-	u32 wlen = sizeof(wakeup);
+	u32 payload_len = sizeof(wakeup);
+	u32 wlen;
 
 	wdata[0] = SPI_WRITE;
-	wdata[1] = wlen >> 8;
-	wdata[2] = wlen & 0xff;
+	wdata[1] = payload_len >> 8;
+	wdata[2] = payload_len & 0xff;
 	index = 3;
-	wlen += index;
 
-	ipio_memcpy(&wdata[index], wakeup, wlen, wlen);
+	/*
+	 * Copy only the dummy payload, not the 3-byte SPI header.  The old
+	 * code copied wlen (payload + header) bytes out of the 9-byte wakeup[]
+	 * array; CONFIG_FORTIFY_SOURCE turns that into a panic as soon as the
+	 * touch controller switches to gesture mode on screen-off.
+	 */
+	ipio_memcpy(&wdata[index], wakeup, payload_len, sizeof(wdata) - index);
+
+	wlen = payload_len + index;
 
 	ILI_INFO("Write dummy to wake up spi pll clk\n");
 	if (ilits->spi_write_then_read(ilits->spi, wdata, wlen, NULL, 0) < 0) {
@@ -330,6 +338,12 @@ static int ili_spi_wrapper(u8 *txbuf, u32 wlen, u8 *rxbuf, u32 rlen, bool spi_ir
 		* to the last index and plus 1 with size.
 		*/
 		if (atomic_read(&ilits->mp_stat) && wdata[index] == P5_X_SET_CDC_INIT) {
+			/* wdata[wlen] below must stay inside wdata[]. */
+			if (wlen >= sizeof(wdata)) {
+				ILI_ERR("No room for CDC checksum (wlen=%d)\n", wlen);
+				ret = -ENOMEM;
+				break;
+			}
 			checksum = ili_calc_packet_checksum(&wdata[index], wlen - index);
 			wdata[wlen] = checksum;
 			wlen++;
