@@ -263,6 +263,7 @@ Only after that, with a current-limited PD supply: plug a 9 V fixed-PD source an
 | `-- Can't find BakaSU git submodule!` from Kbuild | Do not copy BakaSU files in; use the real git submodule |
 | `clang: not found` / empty compiler banner | Put toolchain in `./clang/bin`; the script now computes `KBUILD_COMPILER_STRING` after cloning |
 | `error: Don't have enough permission` | `chmod 755 run.sh` (the 0777 requirement was removed) |
+| `use of undeclared identifier 'REG06_SGM41512_OVP_6P5V'` (9 errors in `oplus_sgm41512_charger.c`) | Fixed: the OVP bit macros are now defined in `oplus_sgm41512_charger.h`, which is the header the compiled driver actually includes. Pull the latest commit and rebuild (incremental is fine). |
 | `scripts/sign-file` / openssl header errors | `sudo apt install libssl-dev` |
 | `No such file: certs/signing_key.pem` / key generation errors | `sudo apt install openssl`; the key is now auto-generated into `out/certs/` — never commit one. The old `certs/mtk_signing_key.pem` is deleted and ignored. |
 | `arm-linux-gnueabihf-gcc: not found` (vdso32) | `sudo apt install gcc-arm-linux-gnueabihf` |

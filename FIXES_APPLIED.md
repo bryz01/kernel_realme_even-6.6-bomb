@@ -6,6 +6,16 @@
 
 ---
 
+## Build fix (from your `build.log`)
+
+Your build stopped at `drivers/power/oplus/v1/charger_ic/oplus_sgm41512_charger.o` with **9 × `use of undeclared identifier 'REG06_SGM41512_OVP_*'`**. That was my mistake in the charger patch: I used the OVP bit macros from `oplus_sgm41512.h`, but the driver that is actually compiled (`oplus_sgm41512_charger.c`) includes **`oplus_sgm41512_charger.h`**, which had no OVP definitions at all. `v1/charger_ic` is a symlink to `../charger_ic`, so it is the same file.
+
+Fixed by adding `REG06_SGM41512_OVP_MASK` / `_5P5V` / `_6P5V` / `_10P5V` / `_14P0V` to `oplus_sgm41512_charger.h` next to `REG06_SGM41512_ADDRESS`. Values match the standalone driver's header: `BIT(6)` = 6.5 V, `BIT(7)` = 10.5 V, mask `0xC0`; the reset value `0x56` selects 6.5 V and `0x96` selects 10.5 V.
+
+Everything else in that log built cleanly, including `ilitek_v3_spi.o` (touch fix), `pd_core.o` (PD defaults) and `GENKEY certs/signing_key.pem` (new signing key). The `make[3..7] *** ... Error 2` lines are just the cascade from this one file. Rebuild after pulling this commit — an incremental `make` is enough, no clean needed.
+
+---
+
 ## 1. Charging / USB-PD — the main fix
 
 `5c3895cd4` made the charger write `0x96` to REG06 on **every hardware init**, raising the SGM41512 input over-voltage threshold from **6.5 V → 10.5 V unconditionally**, with no path that ever lowered it again. A plain 5 V charger therefore ran without that hardware protection. The 9 V PD code also accepted any PDO whose voltage range contained 9 V (including PPS/battery/variable), and never restored the threshold on step-down or unplug.

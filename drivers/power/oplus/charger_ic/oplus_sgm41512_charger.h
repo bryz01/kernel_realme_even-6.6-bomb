@@ -134,6 +134,15 @@
 /* Address:06h */
 #define REG06_SGM41512_ADDRESS							0x06
 
+/* VAC (input) over-voltage threshold, REG06[7:6].
+ * 0x56 has OVP[7:6] = 01 -> 6.5V, 0x96 has 10 -> 10.5V.
+ */
+#define REG06_SGM41512_OVP_MASK		(BIT(7) | BIT(6))
+#define REG06_SGM41512_OVP_5P5V		0
+#define REG06_SGM41512_OVP_6P5V		BIT(6)
+#define REG06_SGM41512_OVP_10P5V	BIT(7)
+#define REG06_SGM41512_OVP_14P0V	(BIT(7) | BIT(6))
+
 #define REG06_SGM41512_OTG_VLIM_MASK						(BIT(5) | BIT(4))
 #define REG06_SGM41512_OTG_VLIM_5150MV					BIT(5)
 
